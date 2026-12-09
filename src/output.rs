@@ -6,6 +6,10 @@ pub(crate) struct Output {
     pub(crate) value: Value,
     /// JSON Pointers relative to each row, in display order.
     pub(crate) fields: Vec<String>,
+    /// Table column aliases keyed by JSON Pointer.
+    pub(crate) table_aliases: &'static [(&'static str, &'static str)],
+    /// Fields that should be readable in full in the table.
+    pub(crate) table_untruncated_fields: &'static [&'static str],
     /// Top-level key containing rows when a response wraps an array.
     pub(crate) collection: Option<&'static str>,
     /// Preserve response metadata and distinguish explicit nulls in tabular output.

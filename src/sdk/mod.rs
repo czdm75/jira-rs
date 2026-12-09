@@ -1,6 +1,7 @@
 //! Authenticated Jira operations with pagination handled by the SDK.
 
 mod auth;
+mod epic;
 mod pagination;
 mod software;
 

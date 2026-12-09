@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
 
+use chrono::{DateTime, FixedOffset};
 use jira_rs::{
+    api::software::types::GetConfigurationResponseColumnConfig,
     api::types::{IssueBean, Project, Transitions, User},
     sdk::Error,
 };
-use serde_json::{Value, to_value};
+use serde_json::{Value, json, to_value};
 
 use crate::{output::Output, renderer::Renderer};
 
@@ -19,13 +21,15 @@ const CHECKED_TRANSITION_FIELDS: &[&str] = &[
     "/transition/name",
     "/transition/global",
 ];
-const TRANSITION_REQUEST_FIELDS: &[&str] = &[
+const REQUEST_FIELDS: &[&str] = &[
     "/request/method",
     "/request/url",
     "/request/headers",
     "/request/body",
 ];
 const BOARD_FIELDS: &[&str] = &["/id", "/name", "/type", "/location/projectKey"];
+const BOARD_FILTER_FIELDS: &[&str] = &["/id", "/name", "/jql", "/subQuery"];
+const BOARD_COLUMN_FIELDS: &[&str] = &["/name", "/statusIds", "/statusNames"];
 const EPIC_FIELDS: &[&str] = &["/id", "/key", "/name", "/summary", "/done"];
 const SPRINT_FIELDS: &[&str] = &["/id", "/name", "/state", "/startDate", "/endDate", "/goal"];
 const ISSUE_FIELDS: &[&str] = &[
@@ -38,15 +42,65 @@ const ISSUE_FIELDS: &[&str] = &[
     "/fields/priority/name",
 ];
 
+const TABLE_ALIASES: &[(&str, &str)] = &[
+    ("/id", "ID"),
+    ("/key", "Key"),
+    ("/name", "Name"),
+    ("/accountId", "Account ID"),
+    ("/displayName", "Name"),
+    ("/emailAddress", "Email"),
+    ("/active", "Active"),
+    ("/projectTypeKey", "Project Type"),
+    ("/location/projectKey", "Project"),
+    ("/jql", "JQL"),
+    ("/subQuery", "Kanban Subquery"),
+    ("/statusIds", "Status IDs"),
+    ("/statusNames", "Status Names"),
+    ("/type", "Type"),
+    ("/summary", "Summary"),
+    ("/done", "Done"),
+    ("/state", "State"),
+    ("/startDate", "Start"),
+    ("/endDate", "End"),
+    ("/goal", "Goal"),
+    ("/fields/summary", "Summary"),
+    ("/fields/description", "Description"),
+    ("/fields/status", "Status"),
+    ("/fields/status/name", "Status"),
+    ("/fields/assignee", "Assignee"),
+    ("/fields/assignee/displayName", "Assignee"),
+    ("/fields/issuetype", "Issue Type"),
+    ("/fields/issuetype/name", "Issue Type"),
+    ("/fields/priority", "Priority"),
+    ("/fields/priority/name", "Priority"),
+    ("/fields/sprint/name", "Sprint"),
+    ("/fields/epic/name", "Epic"),
+    ("/fields/flagged", "Flagged"),
+    ("/issue", "Issue"),
+    ("/epic", "Epic"),
+    ("/result", "Result"),
+    ("/to/name", "To"),
+    ("/transition/id", "Transition ID"),
+    ("/transition/name", "Transition"),
+    ("/transition/global", "Global"),
+    ("/request/method", "Method"),
+    ("/request/url", "URL"),
+    ("/request/headers", "Headers"),
+    ("/request/body", "Body"),
+];
+
 pub(super) enum Records {
     User(User),
     Project(Box<Project>),
     Projects(Vec<Project>),
     Issue(IssueBean),
     Issues(Vec<IssueBean>),
+    IssueEpic(Value),
     Transitions(Transitions),
     CheckedTransition(Value),
     Boards(Value),
+    BoardFilter(Value),
+    BoardColumns(GetConfigurationResponseColumnConfig),
     Epics(Vec<Value>),
     BoardProjects(Value),
     Sprints(Value),
@@ -71,7 +125,40 @@ impl FormattingOptions<'_> {
             Records::Projects(projects) => (to_value(projects)?, PROJECT_FIELDS, None),
             Records::Issue(issue) => (to_value(issue)?, ISSUE_FIELDS, None),
             Records::Issues(issues) => (to_value(issues)?, ISSUE_FIELDS, None),
+            Records::IssueEpic(relation) => {
+                let fields: &[_] = if relation.get("result").is_some() {
+                    &["/issue", "/epic", "/result"]
+                } else {
+                    &["/issue", "/epic"]
+                };
+                (relation.clone(), fields, None)
+            }
             Records::Boards(boards) => (boards.clone(), BOARD_FIELDS, None),
+            Records::BoardFilter(filter) => (filter.clone(), BOARD_FILTER_FIELDS, None),
+            Records::BoardColumns(config) => {
+                let value = if self.full {
+                    let mut value = to_value(config)?;
+                    if config.columns.is_empty() {
+                        value["columns"] = json!([]);
+                    }
+                    value
+                } else {
+                    let columns: Vec<_> = config
+                        .columns
+                        .iter()
+                        .map(|column| {
+                            let (status_ids, status_names): (Vec<_>, Vec<_>) = column
+                                .statuses
+                                .iter()
+                                .filter_map(|status| Some((status.id.as_deref()?, status.name.as_deref())))
+                                .unzip();
+                            json!({"name": column.name, "statusIds": status_ids, "statusNames": status_names})
+                        })
+                        .collect();
+                    json!({"columns": columns})
+                };
+                (value, BOARD_COLUMN_FIELDS, Some("columns"))
+            }
             Records::Epics(epics) => (to_value(epics)?, EPIC_FIELDS, None),
             Records::BoardProjects(projects) => (
                 projects.clone(),
@@ -100,10 +187,15 @@ impl FormattingOptions<'_> {
                 .iter()
                 .map(|path| (*path).to_owned())
                 .collect(),
+            table_aliases: TABLE_ALIASES,
+            table_untruncated_fields: &["/jql", "/subQuery", "/statusIds", "/statusNames"],
             collection,
             full: self.full,
         };
         if matches!(records, Records::SoftwareIssue(_)) {
+            if !self.full {
+                select_display_sprints(&mut output.value);
+            }
             output.fields.extend(
                 [
                     "/fields/sprint/name",
@@ -113,13 +205,11 @@ impl FormattingOptions<'_> {
                 .map(str::to_owned),
             );
         }
-        if matches!(records, Records::CheckedTransition(result) if result.get("request").is_some())
+        if matches!(records, Records::CheckedTransition(result) | Records::IssueEpic(result) if result.get("request").is_some())
         {
-            output.fields.extend(
-                TRANSITION_REQUEST_FIELDS
-                    .iter()
-                    .map(|path| (*path).to_owned()),
-            );
+            output
+                .fields
+                .extend(REQUEST_FIELDS.iter().map(|path| (*path).to_owned()));
         }
         let rows = output.rows();
         if self.full && !rows.is_empty() {
@@ -151,6 +241,56 @@ impl FormattingOptions<'_> {
         }
         Ok(output)
     }
+}
+
+fn select_display_sprints(value: &mut Value) {
+    let rows = match value {
+        Value::Array(rows) => rows.as_mut_slice(),
+        row => std::slice::from_mut(row),
+    };
+    for row in rows {
+        let Some(fields) = row.get_mut("fields").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let current = fields.get("sprint");
+        let current_is_closed = current
+            .and_then(|sprint| sprint.get("state"))
+            .and_then(Value::as_str)
+            == Some("closed");
+        if !current_is_closed && current.and_then(sprint_name).is_some() {
+            continue;
+        }
+
+        let selected = fields
+            .get("closedSprints")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(current.filter(|_| current_is_closed))
+            .filter_map(|sprint| Some((sprint, sprint_name(sprint)?)))
+            .max_by_key(|(sprint, _)| {
+                (
+                    sprint_completion(sprint),
+                    sprint.get("id").and_then(Value::as_u64),
+                )
+            });
+        if let Some((_, name)) = selected {
+            fields.insert("sprint".into(), json!({"name": name}));
+        }
+    }
+}
+
+fn sprint_name(sprint: &Value) -> Option<&str> {
+    sprint.get("name")?.as_str().filter(|name| !name.is_empty())
+}
+
+fn sprint_completion(sprint: &Value) -> Option<DateTime<FixedOffset>> {
+    ["completeDate", "endDate"].into_iter().find_map(|field| {
+        let date = sprint.get(field)?.as_str()?;
+        DateTime::parse_from_rfc3339(date)
+            .or_else(|_| DateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S%.f%z"))
+            .ok()
+    })
 }
 
 fn field_pointer(parent: &str, key: &str) -> String {
@@ -271,8 +411,9 @@ mod tests {
         );
 
         let table = render(Renderer::Table, false, &records);
-        assert!(table.contains("fields.status.name"));
-        assert!(table.contains("第二行"));
+        assert!(table.contains("Status"));
+        assert!(!table.contains("fields.status.name"));
+        assert!(table.contains(&summary.replace('\n', " ")));
         assert!(!table.contains("description"));
     }
 
@@ -386,5 +527,74 @@ mod tests {
         );
         let full = render(Renderer::Json, true, &records);
         assert_eq!(serde_json::from_str::<Value>(&full).unwrap(), response);
+    }
+
+    #[test]
+    fn board_columns_keep_the_configured_order_and_show_all_mapped_statuses() {
+        let spec: Value =
+            serde_json::from_str(include_str!("../../openapi/jira-software-v3.json")).unwrap();
+        let example = spec["paths"]["/rest/agile/1.0/board/{boardId}/configuration"]["get"]
+            ["responses"]["200"]["content"]["application/json"]["example"].as_str().unwrap();
+        let config: jira_rs::api::software::types::GetConfigurationResponse =
+            serde_json::from_str(example).unwrap();
+        let mut config = config.column_config.unwrap();
+        config.columns[0].statuses[0].name = Some("Open".into());
+        config.columns[1].statuses[0].name = Some("In Progress".into());
+        let records = Records::BoardColumns(config);
+        let compact: Value =
+            serde_json::from_str(&render(Renderer::Json, false, &records)).unwrap();
+        assert_eq!(
+            compact,
+            json!({"columns": [
+                {"name": "To Do", "statusIds": ["1", "4"], "statusNames": ["Open", null]},
+                {"name": "In progress", "statusIds": ["3"], "statusNames": ["In Progress"]},
+                {"name": "Done", "statusIds": ["5"], "statusNames": [null]}
+            ]})
+        );
+        let full: Value = serde_json::from_str(&render(Renderer::Json, true, &records)).unwrap();
+        assert_eq!(full["constraintType"], "issueCount");
+        assert_eq!(full["columns"][1]["max"], 4);
+        assert_eq!(full["columns"][0]["statuses"][0]["name"], "Open");
+    }
+
+    #[test]
+    fn board_filter_table_shows_the_complete_jql() {
+        let query =
+            "project = EX AND status IN ('Open', 'In Progress', 'In Review') ORDER BY Rank ASC";
+        let records = Records::BoardFilter(json!({"id": "123", "name": "Example", "jql": query}));
+        let table = render(Renderer::Table, false, &records);
+        assert!(table.contains(query));
+    }
+
+    #[test]
+    fn software_issues_prefer_current_sprint_then_latest_closed_sprint() {
+        let value = json!([
+            {"key": "EX-1", "fields": {
+                "sprint": {"id": 3, "name": "Sprint Three", "state": "active"},
+                "closedSprints": [{"id": 2, "name": "Sprint Two", "state": "closed"}]
+            }},
+            {"key": "EX-2", "fields": {
+                "sprint": null,
+                "closedSprints": [
+                    {"id": 2, "name": "Sprint Two", "completeDate": "2026-12-01T12:00:00.000+0000"},
+                    {"id": 4, "name": "Sprint Four", "completeDate": "2026-12-01T13:00:00+02:00"}
+                ]
+            }},
+            {"key": "EX-3", "fields": {
+                "closedSprints": [{"id": 1, "name": "Sprint One", "endDate": "2026-11-01T12:00:00Z"}]
+            }}
+        ]);
+        let records = Records::SoftwareIssue(value.clone());
+        let table = render(Renderer::Table, false, &records);
+        assert!(table.contains("Sprint Three"));
+        assert!(table.contains("Sprint Two"));
+        assert!(!table.contains("Sprint Four"));
+        let compact: Value =
+            serde_json::from_str(&render(Renderer::Json, false, &records)).unwrap();
+        assert_eq!(compact[0]["fields"]["sprint"]["name"], "Sprint Three");
+        assert_eq!(compact[1]["fields"]["sprint"]["name"], "Sprint Two");
+        assert_eq!(compact[2]["fields"]["sprint"]["name"], "Sprint One");
+        let full: Value = serde_json::from_str(&render(Renderer::Json, true, &records)).unwrap();
+        assert_eq!(full, value);
     }
 }

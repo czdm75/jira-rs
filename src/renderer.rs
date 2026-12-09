@@ -4,11 +4,14 @@ use std::{
     io::{self, Write},
 };
 
-use comfy_table::Table;
+use comfy_table::{Table, TableComponent, presets::NOTHING};
 use jira_rs::sdk::Error;
 use serde_json::{Map, Value};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::output::Output;
+
+const TABLE_CELL_CHARACTERS: usize = 60;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Renderer {
@@ -48,6 +51,14 @@ impl Renderer {
                     .fields
                     .iter()
                     .map(|pointer| {
+                        if matches!(self, Self::Table)
+                            && let Some((_, alias)) = output
+                                .table_aliases
+                                .iter()
+                                .find(|(field, _)| field == pointer)
+                        {
+                            return (*alias).to_owned();
+                        }
                         pointer
                             .split('/')
                             .skip(1)
@@ -75,7 +86,7 @@ impl Renderer {
                         .map(move |pointer| cell_text(row.pointer(pointer), output.full))
                         .chain(metadata.iter().map(|text| Cow::Borrowed(text.as_str())))
                 });
-                write_tabular(writer, self, headers, cells)
+                write_tabular(writer, self, headers, cells, output)
             }
         }
     }
@@ -156,6 +167,22 @@ fn cell_text(value: Option<&Value>, full: bool) -> Cow<'_, str> {
     }
 }
 
+fn table_cell(text: Cow<'_, str>, truncate: bool) -> Cow<'_, str> {
+    let whitespace = ['\r', '\n', '\t', '\u{2028}', '\u{2029}'];
+    let text = if text.contains(whitespace) {
+        Cow::Owned(text.replace("\r\n", " ").replace(whitespace, " "))
+    } else {
+        text
+    };
+    if !truncate {
+        return text;
+    }
+    match text.grapheme_indices(true).nth(TABLE_CELL_CHARACTERS) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &text[..end])),
+        None => text,
+    }
+}
+
 fn write_json(writer: &mut impl Write, value: &Value) -> Result<(), Error> {
     serde_json::to_writer_pretty(&mut *writer, value)?;
     writeln!(writer)?;
@@ -168,15 +195,32 @@ fn write_tabular<'a>(
     renderer: Renderer,
     headers: Vec<String>,
     rows: impl Iterator<Item = impl Iterator<Item = Cow<'a, str>>>,
+    output: &Output,
 ) -> Result<(), Error> {
     match renderer {
         Renderer::Table => {
             let mut table = Table::new();
-            table.set_header(headers);
-            for row in rows {
-                table.add_row(row);
+            table
+                .load_preset(NOTHING)
+                .set_style(TableComponent::HeaderLines, '-')
+                .set_style(TableComponent::VerticalLines, ' ')
+                .set_header(
+                    headers
+                        .into_iter()
+                        .map(|text| table_cell(Cow::Owned(text), true)),
+                );
+            for column in table.column_iter_mut() {
+                column.set_padding((0, 0));
             }
-            writeln!(writer, "{table}")?;
+            for row in rows {
+                table.add_row(row.enumerate().map(|(index, text)| {
+                    let truncate = output.fields.get(index).is_none_or(|field| {
+                        !output.table_untruncated_fields.contains(&field.as_str())
+                    });
+                    table_cell(text, truncate)
+                }));
+            }
+            writeln!(writer, "{}", table.trim_fmt())?;
             writer.flush()?;
         }
         Renderer::Csv => {
@@ -198,6 +242,38 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn table_truncates_long_text_without_wrapping_or_splitting_characters() {
+        let prefix = format!("{}\r\n{}", "界".repeat(30), "👩‍💻".repeat(29));
+        let text = format!("{prefix}tail");
+        let output = Output {
+            value: json!([{ "details": &text }, { "details": &prefix }]),
+            fields: vec!["/details".into()],
+            table_aliases: &[("/details", "Details")],
+            table_untruncated_fields: &[],
+            collection: None,
+            full: false,
+        };
+
+        let mut bytes = Vec::new();
+        Renderer::Table.render(&mut bytes, &output).unwrap();
+        let table = String::from_utf8(bytes).unwrap();
+        let lines: Vec<_> = table.lines().collect();
+        let single_line = prefix.replace("\r\n", " ");
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "Details");
+        assert!(lines[1].starts_with('-') && lines[1].chars().all(|c| c == '-'));
+        assert_eq!(lines[2], format!("{single_line}…"));
+        assert_eq!(lines[3], single_line);
+
+        let mut csv = Vec::new();
+        Renderer::Csv.render(&mut csv, &output).unwrap();
+        assert_eq!(
+            String::from_utf8(csv).unwrap(),
+            format!("details\n\"{text}\"\n\"{prefix}\"\n")
+        );
+    }
+
+    #[test]
     fn applies_escaped_pointers_and_array_indices_in_each_format() {
         let output = Output {
             value: json!({
@@ -205,6 +281,8 @@ mod tests {
                 "items": [{ "name": "omit" }, { "name": "second", "other": "omit" }],
             }),
             fields: ["/a~1b/~0key", "/items/1/name"].map(str::to_owned).to_vec(),
+            table_aliases: &[],
+            table_untruncated_fields: &[],
             collection: None,
             full: false,
         };

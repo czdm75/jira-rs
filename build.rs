@@ -3,15 +3,18 @@ use std::{collections::BTreeSet, env, fs, path::PathBuf};
 use progenitor::InterfaceStyle;
 use serde_json::Value;
 
-const OPERATIONS: [&str; 6] = [
+const OPERATIONS: [&str; 8] = [
     "/rest/api/3/myself",
     "/rest/api/3/project/search",
     "/rest/api/3/project/{projectIdOrKey}",
-    "/rest/api/3/issue/{issueIdOrKey}",
+    ISSUE_PATH,
     TRANSITIONS_PATH,
     "/rest/api/3/search/jql",
+    "/rest/api/3/filter/{id}",
+    "/rest/api/3/status",
 ];
 const TRANSITIONS_PATH: &str = "/rest/api/3/issue/{issueIdOrKey}/transitions";
+const ISSUE_PATH: &str = "/rest/api/3/issue/{issueIdOrKey}";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // https://dac-static.atlassian.com/cloud/jira/platform/swagger-v3.v3.json?_v=1.8516.171
@@ -57,14 +60,27 @@ fn prepare_platform(spec: &mut Value) -> Result<(), Box<dyn std::error::Error>> 
                     key.as_str(),
                     "get" | "parameters" | "servers" | "summary" | "description"
                 ) || (path == TRANSITIONS_PATH && key == "post")
+                    || (path == ISSUE_PATH && key == "put")
             });
     }
 
-    // A successful transition returns 204 No Content.
-    paths[TRANSITIONS_PATH]["post"]["responses"]["204"]
+    for (path, method) in [(TRANSITIONS_PATH, "post"), (ISSUE_PATH, "put")] {
+        paths[path][method]["responses"]["204"]
+            .as_object_mut()
+            .ok_or_else(|| format!("missing {method} {path} 204 response"))?
+            .remove("content");
+    }
+
+    // This client edits without requesting the updated issue in the response.
+    let edit_issue = &mut paths[ISSUE_PATH]["put"];
+    edit_issue["parameters"]
+        .as_array_mut()
+        .ok_or("missing edit issue parameters")?
+        .retain(|parameter| parameter["name"] != "returnIssue");
+    edit_issue["responses"]
         .as_object_mut()
-        .ok_or("missing POST transition 204 response")?
-        .remove("content");
+        .ok_or("missing edit issue responses")?
+        .remove("200");
 
     relax_order_by_enum(&mut paths["/rest/api/3/project/search"]["get"]);
 
@@ -147,6 +163,13 @@ fn prepare_software(spec: &mut Value) -> Result<(), Box<dyn std::error::Error>> 
         .as_object_mut()
         .ok_or("missing Software paths")?;
     relax_order_by_enum(&mut paths["/rest/agile/1.0/board"]["get"]);
+    // The configuration example includes additional location fields such as id and name.
+    let configuration = &mut paths["/rest/agile/1.0/board/{boardId}/configuration"]["get"]["responses"]
+        ["200"]["content"]["application/json"]["schema"];
+    configuration["additionalProperties"] = serde_json::json!({});
+    configuration["properties"]["location"]["additionalProperties"] = serde_json::json!({});
+    configuration["properties"]["columnConfig"]["properties"]["columns"]["items"]["properties"]["statuses"]
+        ["items"]["properties"]["name"] = serde_json::json!({"type": "string"});
     // Atlassian documents this success status without its JSON response body.
     paths["/rest/agile/1.0/board/{boardId}/project/full"]["get"]["responses"]["200"]["content"] =
         serde_json::json!({"application/json": {"schema": {}}});

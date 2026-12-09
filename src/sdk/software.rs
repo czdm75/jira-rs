@@ -1,6 +1,14 @@
+use std::collections::HashMap;
+
 use serde_json::Value;
 
-use crate::api::software::types::{GetAllBoardsResponseValuesItem, GetBoardResponse, IssueBean};
+use crate::api::{
+    software::types::{
+        GetAllBoardsResponseValuesItem, GetBoardResponse, GetConfigurationResponse,
+        GetConfigurationResponseColumnConfig, IssueBean,
+    },
+    types::Filter,
+};
 
 use super::{
     Error, JiraClient,
@@ -54,6 +62,76 @@ impl JiraClient {
 
     pub async fn get_board(&self, board_id: i64) -> Result<GetBoardResponse, Error> {
         Ok(self.software_api().get_board(board_id).await?.into_inner())
+    }
+
+    async fn get_board_configuration(
+        &self,
+        board_id: i64,
+    ) -> Result<GetConfigurationResponse, Error> {
+        Ok(self
+            .software_api()
+            .get_configuration(board_id)
+            .await?
+            .into_inner())
+    }
+
+    /// Retrieve the saved board filter and any Kanban subquery.
+    pub async fn get_board_filter(&self, board_id: i64) -> Result<(Filter, Option<String>), Error> {
+        let config = self.get_board_configuration(board_id).await?;
+        let filter_id = config
+            .filter
+            .and_then(|filter| filter.id)
+            .ok_or_else(|| format!("Jira did not return a filter ID for board {board_id}"))?;
+        let id = filter_id.parse::<i64>().map_err(|_| {
+            format!("Jira returned an invalid filter ID {filter_id:?} for board {board_id}")
+        })?;
+        let filter = self.api.get_filter().id(id).send().await?.into_inner();
+        if filter.jql.is_none() {
+            return Err(format!(
+                "Jira did not return JQL for filter {filter_id} on board {board_id}"
+            )
+            .into());
+        }
+        Ok((
+            filter,
+            config.sub_query.and_then(|sub_query| sub_query.query),
+        ))
+    }
+
+    /// Retrieve the configured columns and resolve their mapped workflow status names.
+    pub async fn get_board_columns(
+        &self,
+        board_id: i64,
+    ) -> Result<GetConfigurationResponseColumnConfig, Error> {
+        let mut config = self
+            .get_board_configuration(board_id)
+            .await?
+            .column_config
+            .ok_or_else(|| {
+                format!("Jira did not return a column configuration for board {board_id}")
+            })?;
+        let statuses = config
+            .columns
+            .iter_mut()
+            .flat_map(|column| &mut column.statuses);
+        let unresolved: Vec<_> = statuses
+            .filter(|status| status.id.is_some() && status.name.is_none())
+            .collect();
+        if !unresolved.is_empty() {
+            let names: HashMap<_, _> = self
+                .api
+                .get_statuses()
+                .send()
+                .await?
+                .into_inner()
+                .into_iter()
+                .filter_map(|status| Some((status.id?, status.name?)))
+                .collect();
+            for status in unresolved {
+                status.name = status.id.as_ref().and_then(|id| names.get(id)).cloned();
+            }
+        }
+        Ok(config)
     }
 
     pub async fn list_board_epics(&self, board_id: i64) -> Result<Vec<Value>, Error> {

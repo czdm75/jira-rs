@@ -1,3 +1,4 @@
+mod list;
 mod output;
 mod software;
 mod transition;
@@ -5,11 +6,13 @@ mod transition;
 use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use jira_rs::sdk::{Error, JiraClient, parse_domain};
 use reqwest::Url;
+use serde_json::json;
 
 use crate::renderer::Renderer;
 
+use self::list::{EpicList, IssueList, ProjectList, SprintList};
 use self::output::{FormattingOptions, Records};
-use self::software::{BoardCommand, SprintCommand};
+use self::software::{BoardCommand, BoardList, SprintCommand};
 
 #[derive(Parser)]
 #[command(version, about = "Command-line client for Jira Cloud")]
@@ -91,6 +94,8 @@ impl Cli {
     fn formatting(&self) -> Result<FormattingOptions<'_>, clap::Error> {
         let fields = match &self.command {
             Command::Issue(IssueCommand::Search { fields, .. }) => fields.as_slice(),
+            Command::Issues(issues) => issues.options.fields(),
+            Command::Board(board) => board.fields(),
             _ => &[],
         };
         Ok(FormattingOptions {
@@ -105,13 +110,26 @@ impl Cli {
 enum Command {
     /// Print the authenticated Jira user.
     Auth,
+    /// List issues with composable project, epic, board, sprint, and JQL filters.
+    Issues(IssueList),
+    /// List epics from a project or board.
+    Epics(EpicList),
+    /// List visible Jira projects or projects associated with a board.
+    Projects(ProjectList),
+    /// List visible Jira boards.
+    Boards(BoardList),
+    /// List sprints on a board.
+    Sprints(SprintList),
     /// Read Jira projects.
     #[command(subcommand)]
     Project(ProjectCommand),
-    /// Read, search, and transition Jira issues.
+    /// Read, search, and update Jira issues.
     #[command(subcommand)]
     Issue(IssueCommand),
-    /// Read Jira Software boards and their related records.
+    /// Read issues belonging to an epic.
+    #[command(subcommand)]
+    Epic(EpicCommand),
+    /// Inspect a Jira board, its saved filter, or its columns.
     #[command(subcommand)]
     Board(BoardCommand),
     /// Read Jira Software sprints and their issues.
@@ -132,6 +150,20 @@ enum ProjectCommand {
         #[arg(value_parser = parse_id_or_key)]
         id_or_key: String,
     },
+    /// List epics in a project by key or ID.
+    Epics {
+        #[arg(value_parser = parse_id_or_key)]
+        project: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum EpicCommand {
+    /// List the direct child issues of an epic by key or ID.
+    Issues {
+        #[arg(value_parser = parse_id_or_key)]
+        epic: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -141,6 +173,18 @@ enum IssueCommand {
     /// View an issue with Jira Software fields by key or ID.
     #[command(alias = "view_agile")]
     ViewAgile(IssueTarget),
+    /// Show an issue's direct epic parent.
+    Epic(IssueTarget),
+    /// Set or replace an issue's epic parent.
+    SetEpic {
+        #[command(flatten)]
+        issue: IssueTarget,
+        /// Epic key or ID.
+        #[arg(value_parser = parse_id_or_key)]
+        epic: String,
+    },
+    /// Clear an issue's epic parent.
+    ClearEpic(IssueTarget),
     /// List available transitions for an issue.
     Transitions(IssueTarget),
     /// Find and run an available transition to a target status.
@@ -190,17 +234,38 @@ pub(crate) async fn run() -> Result<(), Error> {
 async fn query(command: &Command, client: &JiraClient, dry_run: bool) -> Result<Records, Error> {
     Ok(match command {
         Command::Auth => Records::User(client.current_user().await?),
+        Command::Issues(issues) => issues.query(client).await?,
+        Command::Epics(epics) => epics.query(client).await?,
+        Command::Projects(projects) => projects.query(client).await?,
+        Command::Boards(boards) => boards.query(client).await?,
+        Command::Sprints(sprints) => sprints.query(client).await?,
         Command::Project(ProjectCommand::List { query }) => {
             Records::Projects(client.list_projects(query.as_deref()).await?)
         }
         Command::Project(ProjectCommand::View { id_or_key }) => {
             Records::Project(Box::new(client.get_project(id_or_key).await?))
         }
+        Command::Project(ProjectCommand::Epics { project }) => {
+            Records::Issues(client.list_project_epics(project).await?)
+        }
+        Command::Epic(EpicCommand::Issues { epic }) => {
+            Records::Issues(client.list_epic_issues(epic).await?)
+        }
         Command::Issue(IssueCommand::View(target)) => {
             Records::Issue(client.get_issue(&target.id_or_key).await?)
         }
         Command::Issue(IssueCommand::ViewAgile(target)) => {
             Records::SoftwareIssue(client.get_agile_issue(&target.id_or_key).await?)
+        }
+        Command::Issue(IssueCommand::Epic(target)) => Records::IssueEpic(json!({
+            "issue": target.id_or_key,
+            "epic": client.get_issue_epic(&target.id_or_key).await?,
+        })),
+        Command::Issue(IssueCommand::SetEpic { issue, epic }) => {
+            update_issue_epic(client, issue, Some(epic), dry_run).await?
+        }
+        Command::Issue(IssueCommand::ClearEpic(issue)) => {
+            update_issue_epic(client, issue, None, dry_run).await?
         }
         Command::Issue(IssueCommand::Transitions(target)) => {
             Records::Transitions(client.get_transitions(&target.id_or_key).await?)
@@ -215,6 +280,28 @@ async fn query(command: &Command, client: &JiraClient, dry_run: bool) -> Result<
         Command::Board(command) => command.query(client).await?,
         Command::Sprint(command) => command.query(client).await?,
     })
+}
+
+async fn update_issue_epic(
+    client: &JiraClient,
+    issue: &IssueTarget,
+    epic: Option<&str>,
+    dry_run: bool,
+) -> Result<Records, Error> {
+    let request = client
+        .update_issue_epic(&issue.id_or_key, epic, dry_run)
+        .await?;
+    let result = match (dry_run, request.is_some(), epic.is_some()) {
+        (_, true, _) => "dry-run",
+        (true, false, _) => "no change",
+        (_, _, true) => "updated",
+        _ => "cleared",
+    };
+    let mut relation = json!({"issue": issue.id_or_key, "epic": epic, "result": result});
+    if let Some(request) = request {
+        relation["request"] = request;
+    }
+    Ok(Records::IssueEpic(relation))
 }
 
 #[cfg(test)]

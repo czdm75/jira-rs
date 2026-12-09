@@ -1,56 +1,64 @@
 # Jira CLI Cheat Sheet
 
-Set `JIRA_DOMAIN`, `JIRA_EMAIL`, and `JIRA_API_TOKEN`, or use the global options `--domain`, `--email`, and `--token`. Each option overrides its corresponding environment variable and can appear before or after a subcommand.
+Run each command with `jira-cli`.
+
+## Issues
 
 | Command | What it does |
 | --- | --- |
-| `jira-cli auth` | Show the authenticated Jira user. |
-| `jira-cli project list [--query KEYWORD]` | List visible projects, optionally filtering by name or key. |
-| `jira-cli project view PROJ` | Show a project by key or ID. |
-| `jira-cli issue view PROJ-123` | Show an issue by key or ID. |
-| `jira-cli issue view-agile PROJ-123` | Show an issue by key or ID with Jira Software fields. Alias: `view_agile`. |
-| `jira-cli issue transitions PROJ-123` | List available transitions for an issue by key or ID. |
-| `jira-cli issue transition-with-check PROJ-123 'In Progress' [--dry-run]` | Find and run an available transition to the named status. |
-| `jira-cli issue search 'project = PROJ' [--fields summary,status]` | Search issues with JQL and optionally select issue fields to display. |
-| `jira-cli board list [--name NAME] [--project PROJ]` | List visible boards, optionally filtering by name or project key or ID. |
-| `jira-cli board view BOARD_ID` | Show a board. |
-| `jira-cli board backlog BOARD_ID` | List the board's backlog issues. |
-| `jira-cli board epics BOARD_ID` | List epics on the board. |
-| `jira-cli board epic-issues BOARD_ID EPIC_ID` | List issues in an epic on the board. |
-| `jira-cli board issues BOARD_ID` | List issues on the board. |
-| `jira-cli board projects BOARD_ID` | List projects associated with the board. |
-| `jira-cli board projects-full BOARD_ID` | List projects statically referenced by the board filter. |
-| `jira-cli board sprints BOARD_ID` | List sprints on the board. |
-| `jira-cli board sprint-issues BOARD_ID SPRINT_ID` | List issues in a sprint on the board. |
-| `jira-cli sprint view SPRINT_ID` | Show a sprint. |
-| `jira-cli sprint issues SPRINT_ID` | List issues in a sprint. |
+| `issues --project PROJ` | List issues in a project. |
+| `issues --epic PROJ-10` | List an epic's direct child issues. Add `--project PROJ` to filter by each child's project. |
+| `issues --board 42` | List issues on a board. |
+| `issues --board 42 --epic PROJ-10` | List an epic's issues on a board. |
+| `issues --board 42 --backlog --mine` | List the board's backlog issues assigned to you. |
+| `issues --sprint 7` | List issues in a sprint. Add `--board 42` to restrict results to the board. |
+| `issues --board 42 --active-sprints` | List board issues in active sprints. |
+| `issue search 'project = PROJ'` | Run a JQL search. Add `--fields summary,status` to choose output columns. |
+| `issue view PROJ-42` | Show an issue by key or ID. |
+| `issue view-agile PROJ-42` | Show an issue with Jira Software fields. Alias `view_agile`. |
+| `issue epic PROJ-42` | Show the issue's direct epic parent. |
+| `issue set-epic PROJ-42 PROJ-10` | Set or replace the issue's epic parent. Supports `--dry-run`. |
+| `issue clear-epic PROJ-42` | Clear the issue's epic parent. Supports `--dry-run`. |
+| `issue transitions PROJ-42` | List available status transitions. |
+| `issue transition-with-check PROJ-42 'In Progress'` | Find and run a transition to the named status. Supports `--dry-run`. |
 
-Square brackets mark optional arguments. Paginated commands fetch all pages. All five Jira Software issue lists accept `--jql 'expression'`.
+`issues` requires at least one filter. Combine scope filters with `--jql 'JQL'`, `--status STATUS`, and either `--assignee USER` or `--mine`. Use `--fields summary,status` to choose output columns. Choose at most one of `--backlog`, `--sprint`, or `--active-sprints`. `--backlog` requires `--board`.
 
-The global `--dry-run` flag can appear before or after a subcommand. For `issue transition-with-check`, it reads the issue's available transitions, then prints the planned POST without sending it. The preview omits authentication headers. Target status names are case-insensitive. The command requires exactly one available transition to the target. If there are several, it lists them and stops.
+## Epics
 
-All commands support `--json`, `--csv`, `--table`, and `--full`. Choose at most one format flag. Table is the default. All three formats show the same compact set of fields by default.
-
-| Command | Default fields |
+| Command | What it does |
 | --- | --- |
-| `auth` | Account ID, display name, email address, active flag |
-| `project list`, `project view` | ID, key, name, project type |
-| `issue view`, `issue search` | ID, key, summary, status name, assignee display name, issue type name, priority name |
-| `issue transitions` | ID, name, destination status name |
-| `issue transition-with-check` | Issue, target status, result, selected transition, and request preview in dry-run mode |
-| `board list`, `board view` | ID, name, type, location project key |
-| `board epics` | ID, key, name, summary, done flag |
-| `board projects`, `board projects-full` | ID, key, name, project type |
-| `board sprints`, `sprint view` | ID, name, state, start and end dates, goal |
-| `issue view-agile` and Jira Software issue lists | Standard issue fields, sprint name, epic name, flagged status |
+| `epics --project PROJ` | List epic-level issues in a project by key or ID. |
+| `epics --board 42` | List epics on a board. |
 
-Platform issue search requests `*all`. Jira Software issue lists use the API's default field selection. Use `--full` to display all fields returned for each record. For compact issue searches, `--fields` accepts comma-separated Jira field IDs and displays those fields alongside the issue ID and key. Table and CSV use dotted column names for nested fields and JSON text for objects and arrays in cells.
+## Projects
 
-```sh
-jira-cli project list
-jira-cli issue search 'project = PROJ' --csv
-jira-cli issue view PROJ-123 --json --full
-jira-cli --dry-run issue transition-with-check PROJ-123 'In Progress' --json
-jira-cli board sprint-issues 42 123 --jql 'status = Open' --csv
-jira-cli issue view-agile PROJ-123 --json
-```
+| Command | What it does |
+| --- | --- |
+| `projects` | List visible projects. Add `--query KEYWORD` to filter by name or key. |
+| `projects --board 42` | List projects associated with the board. Add `--from-filter` for projects statically referenced by its saved filter. |
+| `project view PROJ` | Show a project by key or ID. |
+
+## Boards
+
+| Command | What it does |
+| --- | --- |
+| `boards` | List visible boards. Filter with `--project PROJ` or `--name Platform`, or combine both. |
+| `board view 42` | Show the board. |
+| `board filter 42` | Show the saved filter JQL and any Kanban subquery. |
+| `board columns 42` | Show columns in order with their mapped workflow statuses. |
+
+## Sprints
+
+| Command | What it does |
+| --- | --- |
+| `sprints --board 42` | List the board's sprints. |
+| `sprint view 7` | Show a sprint by ID. |
+
+## Account
+
+| Command | What it does |
+| --- | --- |
+| `auth` | Show the authenticated Jira user. |
+
+Existing scripts can still use the nested listing commands, including `project list`, `project epics`, `epic issues`, `sprint issues`, and the nested board listings.
